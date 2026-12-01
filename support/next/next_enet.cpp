@@ -3,15 +3,12 @@
 // DDR3 mailbox layout (ARM physical 0x1FF00000, the same window the
 // A2065 uses; the cores are mutually exclusive).  All slots are 64-bit
 // little-endian words; frame byte i sits at slot byte 8+i:
-//   +0x0000  MAGIC     0x4E58544554483031 ("NXTETH01") or
-//                      0x4E58544554483032 ("NXTETH02"), FPGA-written last
+//   +0x0000  MAGIC     0x4E58544554483031 ("NXTETH01") or ...32 ("NXTETH02"), FPGA-written last
 //   +0x0008  TX_WPTR   FPGA increments per transmitted frame
 //   +0x0010  RX_WPTR   this daemon increments per delivered frame
 //   +0x0018  RX_RPTR   FPGA increments per consumed frame
 //   +0x0020  GUEST_MAC bit63 valid, bits[47:0] station address
-//   +0x0028  NET_MODE  NXTETH02 only: bit63 valid, bits[2:0] the NB_MODE_
-//                      to open, the core's OSD choice as latched at its
-//                      last reset (NXTETH01: the mode is in status[54:52])
+//   +0x0028  NET_MODE  NXTETH02 only: bit63 valid, bits[2:0] the NB_MODE_, latched at core reset
 //   +0x0800  TX slots: 4 x 2048 bytes (u64 len header, then frame)
 //   +0x2800  RX slots: 4 x 2048 bytes
 
@@ -68,14 +65,8 @@ extern int  a2065_mode_available(int mode);
 #define MAX_FRAME      1600
 #define MAX_WIRE_FRAME 1518    // longest frame that fits the guest's wire
 
-// Frames waiting for a free FPGA RX slot.  The ring is only 4 deep and a
-// TCP sender bursts a whole window (8 or more frames) back to back, so
-// dropping on a full ring loses most of every burst and TCP crawls in
-// retransmit backoff.  Queued frames older than RXQ_MAX_AGE_MS are
-// dropped instead, so a guest whose receiver is off (boot ROM self-test)
-// is never flooded with stale traffic once it arms.
-#define RXQ_LEN        64
-#define RXQ_MAX_AGE_MS 50
+#define RXQ_LEN        64      // queued in front of the 4-slot FPGA ring, which a TCP burst overruns
+#define RXQ_MAX_AGE_MS 50      // older frames drop, so a guest that arms late sees no stale traffic
 
 static volatile uint8_t *mb = 0;
 static int      running = 0;      // start() called for this core
@@ -96,12 +87,7 @@ static rxq_frame rxq[RXQ_LEN];
 static int      rxq_head = 0;     // oldest queued frame
 static int      rxq_count = 0;
 
-// GRO (generic receive offload) makes the host NIC driver merge
-// consecutive TCP segments into one large packet before the packet socket
-// sees it.  Handed to the guest, such a "frame" is garbage: the guest
-// drops it and TCP stalls in retransmit timeouts (~1 KB/s).  GRO is turned
-// off on the interfaces the bridge reads while it is up, and the old
-// setting is put back when it closes.
+// GRO merges TCP segments into packets the guest drops; it is off on the bridged interfaces while open
 static char gro_if[2][IFNAMSIZ];
 static int  gro_was[2];
 static int  gro_n = 0;
@@ -262,9 +248,6 @@ void next_enet_stop(void)
 	printf("[next-enet] stopped\n");
 }
 
-// The mode to run: NXTETH02 cores publish it in the mailbox (so it changes
-// only at the core's reset, like its other settings); NXTETH01 cores (the
-// mono NeXT core, older NeXT-Color builds) keep it in status[54:52].
 static int mode_now(uint64_t magic)
 {
 	int mode;
@@ -347,12 +330,7 @@ void next_enet_poll(void)
 		tx_rd++;
 	}
 
-	// Drain the socket dry every pass so the kernel buffer never holds
-	// stale traffic (every LAN broadcast since bridge-up would otherwise
-	// flood the guest the moment it arms its receiver, which broke the
-	// boot ROM's ethernet self-test on a live network).  Frames go to a
-	// short, age-limited queue; a full queue drops the new frame, as a
-	// NIC whose receiver is not keeping up drops frames on the wire.
+	// Drain the socket dry every pass so no stale traffic waits in the kernel; a full queue drops the frame
 	for (;;)
 	{
 		int len = ethernet_recv_nb(frame, sizeof(frame));
